@@ -97,6 +97,7 @@ curl -X POST https://your-site.com/wp-json/linkinterface/v1/get-links \
 | TDK信息返回 | 开启后返回站点名称、描述、图片地址 |
 | 扩展元数据返回 | 开启后额外返回 id、target、relation、notes、rating、categories |
 | IP白名单 | 开启后仅白名单 IP 可访问，支持 CIDR |
+| 可信代理 | 仅当请求来自这些代理时才信任 X-Forwarded-For/X-Real-IP 转发头，防止白名单被伪造 IP 绕过 |
 | Redis缓存 | 开启后可降低接口重复请求开销，缓存 1–60 分钟 |
 
 ## 版本更新检测

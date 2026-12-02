@@ -2,8 +2,14 @@
 /**
  * Plugin Name: 链接通讯接口
  * Description: 为您方便的提供WordPress中您保存的链接信息，此插件由Hank[谶航辰]开发，不收费！不收费！如遇到收费被骗请自行负责！
- * Version: 1.4.0
+ * Version: 1.4.1
  * Author: Hank[谶航辰]
+ *
+ * Changelog:
+ * 1.4.1 - 安全更新
+ * - 修复 IP 白名单可被 X-Forwarded-For/X-Real-IP 伪造绕过的漏洞（引入可信代理机制，默认不信任任何转发头）
+ * - 通讯密钥比对改用 hash_equals() 恒定时间比较，消除时序侧信道
+ * - Redis 清空缓存由阻塞式 KEYS 改为 SCAN 迭代，避免阻塞单线程进程
  */
 
 // 防止直接访问
@@ -14,7 +20,7 @@ if (!defined('ABSPATH')) {
 class LinkCommInterface {
 
     // 插件版本号（与下方 Version 头及前端资源版本保持一致）
-    const LHANK_VERSION = '1.4.0';
+    const LHANK_VERSION = '1.4.1';
     // 用于版本检测的 GitHub 仓库（最新发行版来源）
     const GITHUB_REPO = 'XINYUCloud/link-hank';
 
@@ -224,6 +230,7 @@ class LinkCommInterface {
             $settings['extended_metadata_enabled'] = 'off';
             $settings['whitelist_enabled'] = 'off';
             $settings['whitelist_ips'] = '';
+            $settings['trusted_proxies'] = '';
             $settings['redis_enabled'] = 'off';
             $settings['redis_ttl'] = 10;
             update_option($this->option_key, $settings);
@@ -323,24 +330,70 @@ class LinkCommInterface {
     }
 
     private function get_client_ip() {
-        $headers = [
-            'HTTP_X_FORWARDED_FOR',
-            'HTTP_X_REAL_IP',
-            'HTTP_CF_CONNECTING_IP',
-            'REMOTE_ADDR'
-        ];
-        
-        foreach ($headers as $header) {
-            if (!empty($_SERVER[$header])) {
-                $ips = explode(',', $_SERVER[$header]);
-                $ip = trim($ips[0]);
-                if (filter_var($ip, FILTER_VALIDATE_IP)) {
-                    return $ip;
-                }
+        // 只有当直接连接来自可信代理/负载均衡时，才信任其转发的 X-Forwarded-For / X-Real-IP，
+        // 否则一律取 REMOTE_ADDR，防止攻击者伪造请求头绕过 IP 白名单。
+        $remote = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : null;
+        $trusted_proxies = $this->get_trusted_proxies();
+
+        if (empty($trusted_proxies)) {
+            // 未配置可信代理：直接 IP 即客户端自身，忽略任何转发头
+            return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '0.0.0.0';
+        }
+
+        // 直接连接必须在可信代理列表中，才考虑使用其转发的客户端 IP
+        $direct_trusted = false;
+        foreach ($trusted_proxies as $proxy) {
+            if ($this->ip_in_range($remote, $proxy)) {
+                $direct_trusted = true;
+                break;
             }
         }
-        
-        return $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
+        if (!$direct_trusted) {
+            return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '0.0.0.0';
+        }
+
+        // 从 X-Forwarded-For 链中，自右向左定位第一个不属于可信代理的真实客户端 IP
+        $xff = isset($_SERVER['HTTP_X_FORWARDED_FOR']) ? $_SERVER['HTTP_X_FORWARDED_FOR'] : '';
+        $chain = array_map('trim', explode(',', $xff));
+        for ($i = count($chain) - 1; $i >= 0; $i--) {
+            $candidate = $chain[$i];
+            if ($candidate === '') {
+                continue;
+            }
+            if (filter_var($candidate, FILTER_VALIDATE_IP) && !$this->is_trusted_proxy($candidate, $trusted_proxies)) {
+                return $candidate;
+            }
+        }
+
+        // 退而求其次：X-Real-IP
+        $real = isset($_SERVER['HTTP_X_REAL_IP']) ? trim($_SERVER['HTTP_X_REAL_IP']) : '';
+        if (filter_var($real, FILTER_VALIDATE_IP) && !$this->is_trusted_proxy($real, $trusted_proxies)) {
+            return $real;
+        }
+
+        return filter_var($remote, FILTER_VALIDATE_IP) ? $remote : '0.0.0.0';
+    }
+
+    /**
+     * 获取可信代理列表（配置项 trusted_proxies，每行一个 IP/CIDR）
+     */
+    private function get_trusted_proxies() {
+        $settings = get_option($this->option_key, []);
+        $raw = isset($settings['trusted_proxies']) ? trim((string) $settings['trusted_proxies']) : '';
+        if ($raw === '') {
+            return [];
+        }
+        $proxies = array_map('trim', explode("\n", str_replace("\r", '', $raw)));
+        return array_values(array_filter($proxies));
+    }
+
+    private function is_trusted_proxy($ip, array $trusted_proxies) {
+        foreach ($trusted_proxies as $proxy) {
+            if ($this->ip_in_range($ip, $proxy)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function verify_comm_permission($request) {
@@ -358,7 +411,9 @@ class LinkCommInterface {
         }
         
         $comm_key = $request->get_header('X-Comm-Key');
-        if (empty($comm_key) || $comm_key !== $settings['comm_key']) {
+        $expected_key = isset($settings['comm_key']) ? $settings['comm_key'] : '';
+        // 使用恒定时间比较，避免时序侧信道泄露密钥长度/前缀
+        if (empty($comm_key) || !is_string($expected_key) || $expected_key === '' || !hash_equals($expected_key, $comm_key)) {
             return new WP_Error('invalid_comm_key', '无效的通讯密钥', ['status' => 401]);
         }
         
@@ -576,6 +631,14 @@ class LinkCommInterface {
         );
         
         add_settings_field(
+            'trusted_proxies',
+            '可信代理',
+            [$this, 'render_trusted_proxies_field'],
+            'link-comm-interface-settings',
+            'link_comm_interface_features'
+        );
+        
+        add_settings_field(
             'redis_enabled',
             'Redis缓存',
             [$this, 'render_redis_field'],
@@ -708,6 +771,18 @@ class LinkCommInterface {
         <?php
     }
 
+    public function render_trusted_proxies_field() {
+        $settings = get_option($this->option_key, []);
+        $trusted_proxies = isset($settings['trusted_proxies']) ? $settings['trusted_proxies'] : '';
+        ?>
+        <textarea name="<?php echo esc_attr($this->option_key); ?>[trusted_proxies]" 
+                  class="lci-textarea"
+                  placeholder="每行一个IP或CIDR，例如：&#10;10.0.0.0/8&#10;172.16.0.0/12&#10;192.168.0.0/16&#10;127.0.0.1"
+                  rows="5"><?php echo esc_textarea($trusted_proxies); ?></textarea>
+        <p class="lci-description">仅当请求来自这些代理/负载均衡器时，才信任 X-Forwarded-For / X-Real-IP 中的客户端 IP；否则一律取真实连接地址(REMOTE_ADDR)。留空表示不信任任何转发头（直接连接场景）。</p>
+        <?php
+    }
+
     public function render_redis_field() {
         $settings = get_option($this->option_key, []);
         $redis_enabled = isset($settings['redis_enabled']) ? $settings['redis_enabled'] : 'off';
@@ -759,6 +834,7 @@ class LinkCommInterface {
         $output['extended_metadata_enabled'] = isset($input['extended_metadata_enabled']) && $input['extended_metadata_enabled'] === 'on' ? 'on' : 'off';
         $output['whitelist_enabled'] = isset($input['whitelist_enabled']) && $input['whitelist_enabled'] === 'on' ? 'on' : 'off';
         $output['whitelist_ips'] = isset($input['whitelist_ips']) ? sanitize_textarea_field($input['whitelist_ips']) : '';
+        $output['trusted_proxies'] = isset($input['trusted_proxies']) ? sanitize_textarea_field($input['trusted_proxies']) : '';
         $output['redis_enabled'] = isset($input['redis_enabled']) && $input['redis_enabled'] === 'on' ? 'on' : 'off';
         $output['redis_ttl'] = isset($input['redis_ttl']) ? max(1, min(60, intval($input['redis_ttl']))) : 10;
         
@@ -774,12 +850,17 @@ class LinkCommInterface {
     private function clear_all_cache() {
         if ($this->redis !== null) {
             try {
-                $keys = $this->redis->keys($this->cache_key_prefix . '*');
-                if (!empty($keys)) {
-                    $this->redis->del($keys);
+                // 使用 SCAN 迭代替代 KEYS *：KEYS 会阻塞单线程 Redis 进程，
+                // 在大规模 keyspace 下可致服务卡死。
+                $pattern = $this->cache_key_prefix . '*';
+                $it = 0;
+                while (($keys = $this->redis->scan($it, $pattern)) !== false && $it !== -1) {
+                    if (!empty($keys)) {
+                        $this->redis->del($keys);
+                    }
                 }
             } catch (Exception $e) {
-           
+
             }
         }
     }
