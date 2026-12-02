@@ -17,6 +17,8 @@
             
             $('#import-config-btn').on('click', this.handleImport);
             
+            $('#check-update-btn').on('click', this.handleCheckUpdate);
+            
             $('#copy-export-config').on('click', this.handleCopyExport);
             
             $('#apply-import-config').on('click', this.handleApplyImport);
@@ -84,6 +86,42 @@
                     $('#lci-comm-key').val(randomKey);
                 } else {
                     $('#lci-comm-key').val(newKey);
+                }
+            });
+        },
+
+        handleCheckUpdate: function() {
+            const btn = $('#check-update-btn');
+            btn.prop('disabled', true);
+            const originalHtml = btn.html();
+            btn.html('检查中...');
+            
+            $.ajax({
+                url: linkCommAjax.ajaxurl,
+                type: 'POST',
+                data: {
+                    action: 'lci_check_update',
+                    nonce: linkCommAjax.nonce
+                },
+                success: function(response) {
+                    if (response.success && response.data) {
+                        const d = response.data;
+                        let type = 'success';
+                        let message = d.message;
+                        if (d.has_update && d.repo_url) {
+                            type = 'warning';
+                            message = message + '，前往 ' + d.repo_url + ' 下载';
+                        }
+                        LinkCommAdmin.showToast(message, type);
+                    } else {
+                        LinkCommAdmin.showToast('检查更新失败，请重试', 'error');
+                    }
+                },
+                error: function() {
+                    LinkCommAdmin.showToast('检查更新失败，请重试', 'error');
+                },
+                complete: function() {
+                    btn.prop('disabled', false).html(originalHtml);
                 }
             });
         },

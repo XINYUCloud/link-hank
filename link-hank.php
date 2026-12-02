@@ -2,7 +2,7 @@
 /**
  * Plugin Name: 链接通讯接口
  * Description: 为您方便的提供WordPress中您保存的链接信息，此插件由Hank[谶航辰]开发，不收费！不收费！如遇到收费被骗请自行负责！
- * Version: 1.3
+ * Version: 1.4.0
  * Author: Hank[谶航辰]
  */
 
@@ -12,6 +12,11 @@ if (!defined('ABSPATH')) {
 }
 
 class LinkCommInterface {
+
+    // 插件版本号（与下方 Version 头及前端资源版本保持一致）
+    const LHANK_VERSION = '1.4.0';
+    // 用于版本检测的 GitHub 仓库（最新发行版来源）
+    const GITHUB_REPO = 'XINYUCloud/link-hank';
 
     private static $instance = null;
     private $option_key = 'link_comm_interface_settings';
@@ -23,13 +28,22 @@ class LinkCommInterface {
         add_action('admin_menu', [$this, 'add_admin_menu']);
         add_action('admin_init', [$this, 'register_settings']);
         add_action('admin_enqueue_scripts', [$this, 'enqueue_admin_assets']);
-        
+
         register_activation_hook(__FILE__, [$this, 'activate_plugin']);
-        
+
         add_action('wp_ajax_clear_redis_cache', [$this, 'ajax_clear_redis_cache']);
         add_action('wp_ajax_export_config', [$this, 'ajax_export_config']);
         add_action('wp_ajax_import_config', [$this, 'ajax_import_config']);
-        
+        add_action('wp_ajax_lci_check_update', [$this, 'ajax_check_update']);
+
+        // 版本更新检测
+        add_action('lci_check_for_updates', [$this, 'check_for_updates']);
+        add_action('admin_notices', [$this, 'render_update_notice']);
+        add_action('lci_daily_version_check', [$this, 'check_for_updates']);
+
+        // 注册每日一次的版本检测计划任务
+        add_action('plugins_loaded', [$this, 'schedule_version_check']);
+
         $this->init_redis();
     }
 
@@ -56,6 +70,121 @@ class LinkCommInterface {
     }
 
     /**
+     * 注册每日一次的版本检测计划任务
+     */
+    public function schedule_version_check() {
+        if (!wp_next_scheduled('lci_daily_version_check')) {
+            wp_schedule_event(time() + HOUR_IN_SECONDS, 'daily', 'lci_daily_version_check');
+        }
+    }
+
+    /**
+     * 获取本地插件版本
+     */
+    public static function get_local_version() {
+        return self::LHANK_VERSION;
+    }
+
+    /**
+     * 从 GitHub 仓库获取最新发行版本
+     * 调用 GitHub 最新 Release API，结果带缓存（24 小时），失败静默返回 null。
+     *
+     * @return string|null 最新发行版 tag（如 v1.4.0），获取失败返回 null
+     */
+    private function get_latest_release_version() {
+        $cache_key = $this->cache_key_prefix . 'latest_release';
+        $cached = get_transient($cache_key);
+        if (false !== $cached && is_array($cached)) {
+            return $cached['version'];
+        }
+
+        $url = 'https://api.github.com/repos/' . rawurlencode(self::GITHUB_REPO) . '/releases/latest';
+        $response = wp_remote_get($url, [
+            'timeout' => 15,
+            'headers' => [
+                'Accept' => 'application/vnd.github+json',
+                'User-Agent' => 'link-hank-updater/' . self::LHANK_VERSION,
+            ],
+        ]);
+
+        if (is_wp_error($response)) {
+            // 保留上次结果（若有）以避免网络抖动时闪烁提示
+            return is_array($cached) ? $cached['version'] : null;
+        }
+
+        $body = json_decode(wp_remote_retrieve_body($response), true);
+        $tag = isset($body['tag_name']) ? trim((string) $body['tag_name']) : '';
+        if ($tag === '') {
+            return null;
+        }
+
+        // 去掉可能的 "v" 前缀得到纯版本号
+        $version = ltrim($tag, 'vV');
+
+        set_transient($cache_key, ['version' => $version, 'tag' => $tag], 24 * HOUR_IN_SECONDS);
+        return $version;
+    }
+
+    /**
+     * 比较本地版本与仓库最新发行版，记录检测结果
+     */
+    public function check_for_updates() {
+        $latest = $this->get_latest_release_version();
+        if ($latest === null) {
+            return;
+        }
+
+        $local = self::LHANK_VERSION;
+        $compare = version_compare($latest, $local, '>');
+        $update = $compare ? true : false;
+
+        // 仅在新发现有更新、或结果有变化时写入，避免高频写数据库
+        $last_result = get_option('lci_last_update_check', []);
+        if (
+            !is_array($last_result)
+            || $last_result['has_update'] !== $update
+            || $last_result['latest'] !== $latest
+        ) {
+            update_option('lci_last_update_check', [
+                'has_update' => $update,
+                'latest' => $latest,
+                'local' => $local,
+                'checked_at' => current_time('mysql'),
+            ]);
+        }
+    }
+
+    /**
+     * 在后台顶部显示版本更新提示
+     */
+    public function render_update_notice() {
+        // 仅在本插件设置页或插件列表页展示，避免全站干扰
+        $screen = function_exists('get_current_screen') ? get_current_screen() : null;
+        $is_plugin_page = ($screen && in_array($screen->id, ['link-comm-interface-settings'], true));
+        $is_plugin_list = isset($_GET['page']) && false !== stripos((string) (isset($_GET['page']) ? $_GET['page'] : ''), 'plugin');
+
+        if (!$is_plugin_page && !$is_plugin_list) {
+            return;
+        }
+
+        $result = get_option('lci_last_update_check', []);
+        if (empty($result['has_update'])) {
+            return;
+        }
+
+        $local = isset($result['local']) ? $result['local'] : self::LHANK_VERSION;
+        $latest = isset($result['latest']) ? $result['latest'] : '';
+        $repo_url = 'https://github.com/' . self::GITHUB_REPO . '/releases';
+
+        echo '<div class="notice notice-warning is-dismissible lci-update-notice" id="lci-update-notice">';
+        echo '<p>';
+        echo '<strong>链接通讯接口</strong> 有新版本可用：当前 <code>' . esc_html($local) . '</code>，最新版本 <code>' . esc_html($latest) . '</code>。';
+        echo '请访问 <a href="' . esc_url($repo_url) . '" target="_blank" rel="noopener noreferrer">GitHub Releases</a> 下载并手动更新插件。';
+        echo '</p>';
+        echo '</div>';
+    }
+
+    /**
      * 加载页面资源
      */
     public function enqueue_admin_assets($hook) {
@@ -67,20 +196,21 @@ class LinkCommInterface {
             'link-comm-interface-admin',
             plugin_dir_url(__FILE__) . 'material/index/css/index.css',
             [],
-            '1.3'
+            self::LHANK_VERSION
         );
         
         wp_enqueue_script(
             'link-comm-interface-admin',
             plugin_dir_url(__FILE__) . 'material/index/js/index.js',
             ['jquery'],
-            '1.3',
+            self::LHANK_VERSION,
             true
         );
         
         wp_localize_script('link-comm-interface-admin', 'linkCommAjax', [
             'ajaxurl' => admin_url('admin-ajax.php'),
-            'nonce' => wp_create_nonce('link_comm_interface_nonce')
+            'nonce' => wp_create_nonce('link_comm_interface_nonce'),
+            'githubRepo' => self::GITHUB_REPO
         ]);
     }
     
@@ -91,6 +221,7 @@ class LinkCommInterface {
             $settings['status'] = 'on';
             $settings['selected_categories'] = [];
             $settings['tdk_enabled'] = 'off';
+            $settings['extended_metadata_enabled'] = 'off';
             $settings['whitelist_enabled'] = 'off';
             $settings['whitelist_ips'] = '';
             $settings['redis_enabled'] = 'off';
@@ -234,8 +365,8 @@ class LinkCommInterface {
         return true;
     }
 
-    private function get_cache_key($selected_categories, $tdk_enabled) {
-        $key = $this->cache_key_prefix . 'links_' . md5(serialize($selected_categories) . '_' . $tdk_enabled);
+    private function get_cache_key($selected_categories, $tdk_enabled, $extended_enabled) {
+        $key = $this->cache_key_prefix . 'links_' . md5(serialize($selected_categories) . '_' . $tdk_enabled . '_' . $extended_enabled);
         return $key;
     }
 
@@ -275,10 +406,11 @@ class LinkCommInterface {
         $settings = get_option($this->option_key, []);
         $selected_categories = isset($settings['selected_categories']) ? $settings['selected_categories'] : [];
         $tdk_enabled = isset($settings['tdk_enabled']) && $settings['tdk_enabled'] === 'on';
+        $extended_enabled = isset($settings['extended_metadata_enabled']) && $settings['extended_metadata_enabled'] === 'on';
         $redis_enabled = isset($settings['redis_enabled']) && $settings['redis_enabled'] === 'on' && $this->redis !== null;
         
         if ($redis_enabled) {
-            $cache_key = $this->get_cache_key($selected_categories, $tdk_enabled);
+            $cache_key = $this->get_cache_key($selected_categories, $tdk_enabled, $extended_enabled);
             $cached_data = $this->get_cached_links($cache_key);
             if ($cached_data !== false) {
                 return rest_ensure_response($cached_data);
@@ -313,6 +445,24 @@ class LinkCommInterface {
                     $link_data['title'] = !empty($bookmark->link_name) ? $bookmark->link_name : null;
                     $link_data['description'] = !empty($bookmark->link_description) ? $bookmark->link_description : null;
                     $link_data['image_url'] = !empty($bookmark->link_image) ? $bookmark->link_image : null;
+                }
+                
+                // 扩展元数据：链接的完整管理属性
+                if ($extended_enabled) {
+                    $link_data['id'] = (int) $bookmark->link_id;
+                    $link_data['name'] = !empty($bookmark->link_name) ? $bookmark->link_name : null;
+                    $link_data['target'] = !empty($bookmark->link_target) ? $bookmark->link_target : null;
+                    $link_data['relation'] = !empty($bookmark->link_rel) ? $bookmark->link_rel : null;
+                    $link_data['notes'] = !empty($bookmark->link_notes) ? $bookmark->link_notes : null;
+                    $link_data['rating'] = (int) $bookmark->link_rating;
+                    $link_data['categories'] = (array) get_the_terms($bookmark->link_id, 'link_category');
+                    $link_data['categories'] = array_map(static function ($term) {
+                        return [
+                            'term_id' => (int) $term->term_id,
+                            'name' => $term->name,
+                            'slug' => $term->slug,
+                        ];
+                    }, array_values(array_filter($link_data['categories'])));
                 }
                 
                 if (!empty($link_data['link_url'])) {
@@ -405,6 +555,14 @@ class LinkCommInterface {
             'tdk_enabled',
             'TDK信息返回',
             [$this, 'render_tdk_field'],
+            'link-comm-interface-settings',
+            'link_comm_interface_features'
+        );
+        
+        add_settings_field(
+            'extended_metadata_enabled',
+            '扩展元数据返回',
+            [$this, 'render_extended_field'],
             'link-comm-interface-settings',
             'link_comm_interface_features'
         );
@@ -509,6 +667,21 @@ class LinkCommInterface {
         <?php
     }
 
+    public function render_extended_field() {
+        $settings = get_option($this->option_key, []);
+        $enabled = isset($settings['extended_metadata_enabled']) ? $settings['extended_metadata_enabled'] : 'off';
+        ?>
+        <label class="lci-toggle">
+            <input type="checkbox"
+                   name="<?php echo esc_attr($this->option_key); ?>[extended_metadata_enabled]"
+                   value="on"
+                   <?php checked($enabled, 'on'); ?>>
+            <span class="lci-toggle-slider"></span>
+            <span class="lci-toggle-label">开启后将额外返回链接的扩展管理属性(id、target、relation、notes、rating、categories)</span>
+        </label>
+        <?php
+    }
+
     public function render_whitelist_field() {
         $settings = get_option($this->option_key, []);
         $whitelist_enabled = isset($settings['whitelist_enabled']) ? $settings['whitelist_enabled'] : 'off';
@@ -583,6 +756,7 @@ class LinkCommInterface {
             ? array_map('intval', $input['selected_categories']) 
             : [];
         $output['tdk_enabled'] = isset($input['tdk_enabled']) && $input['tdk_enabled'] === 'on' ? 'on' : 'off';
+        $output['extended_metadata_enabled'] = isset($input['extended_metadata_enabled']) && $input['extended_metadata_enabled'] === 'on' ? 'on' : 'off';
         $output['whitelist_enabled'] = isset($input['whitelist_enabled']) && $input['whitelist_enabled'] === 'on' ? 'on' : 'off';
         $output['whitelist_ips'] = isset($input['whitelist_ips']) ? sanitize_textarea_field($input['whitelist_ips']) : '';
         $output['redis_enabled'] = isset($input['redis_enabled']) && $input['redis_enabled'] === 'on' ? 'on' : 'off';
@@ -631,12 +805,37 @@ class LinkCommInterface {
         
         $settings = get_option($this->option_key, []);
         $export_data = [
-            'version' => '1.3',
+            'version' => self::LHANK_VERSION,
             'timestamp' => current_time('mysql'),
             'settings' => $settings
         ];
         
         wp_send_json_success($export_data);
+    }
+
+    public function ajax_check_update() {
+        check_ajax_referer('link_comm_interface_nonce', 'nonce');
+        
+        if (!current_user_can('manage_options')) {
+            wp_die('权限不足');
+        }
+        
+        $this->check_for_updates();
+        
+        $result = get_option('lci_last_update_check', []);
+        $has_update = !empty($result['has_update']);
+        $latest = isset($result['latest']) ? $result['latest'] : '';
+        $local = self::LHANK_VERSION;
+        
+        wp_send_json_success([
+            'local_version' => $local,
+            'latest_version' => $latest,
+            'has_update' => $has_update,
+            'repo_url' => 'https://github.com/' . self::GITHUB_REPO . '/releases',
+            'message' => $has_update
+                ? ('发现新版本 v' . $latest)
+                : '当前已是最新版本 v' . $local,
+        ]);
     }
 
     public function ajax_import_config() {
@@ -670,8 +869,17 @@ class LinkCommInterface {
         ?>
         <div class="lci-wrap">
             <div class="lci-header">
-                <h1 class="lci-title">链接通讯接口设置</h1>
+                <h1 class="lci-title">链接通讯接口设置 <span class="lci-version-tag">v<?php echo esc_html(self::LHANK_VERSION); ?></span></h1>
                 <div class="lci-header-actions">
+                    <button type="button" class="lci-btn lci-btn-outline" id="check-update-btn">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M21 2v6h-6"/>
+                            <path d="M3 12a9 9 0 0 1 15-6.7L21 8"/>
+                            <path d="M3 22v-6h6"/>
+                            <path d="M21 12a9 9 0 0 1-15 6.7L3 16"/>
+                        </svg>
+                        检查更新
+                    </button>
                     <button type="button" class="lci-btn lci-btn-outline" id="export-config-btn">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>

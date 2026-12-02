@@ -13,6 +13,8 @@
 - **TDK 信息**：可选返回链接名称、描述、图片地址
 - **IP 白名单**：支持 IPv4 / IPv6，支持 CIDR（如 `192.168.1.0/24`、`2001:db8::/32`）
 - **Redis 缓存**：可选开启，缓存时间 1–60 分钟，支持一键清除缓存
+- **扩展元数据**：可选返回链接的完整管理属性（id、target、relation、notes、rating、categories）
+- **版本更新检测**：自动从仓库最新发行版（GitHub Releases）与本地版本比较，发现新版本时后台提示，并支持手动「检查更新」
 - **配置导出/导入**：后台一键导出 JSON 配置，方便备份与迁移
 - **总开关**：可随时停用接口，中断所有外部请求
 
@@ -93,8 +95,17 @@ curl -X POST https://your-site.com/wp-json/linkinterface/v1/get-links \
 | 通讯密钥 | 外部请求需在 `X-Comm-Key` 请求头中携带 |
 | 链接分类筛选 | 勾选需要返回的链接分类 |
 | TDK信息返回 | 开启后返回站点名称、描述、图片地址 |
+| 扩展元数据返回 | 开启后额外返回 id、target、relation、notes、rating、categories |
 | IP白名单 | 开启后仅白名单 IP 可访问，支持 CIDR |
 | Redis缓存 | 开启后可降低接口重复请求开销，缓存 1–60 分钟 |
+
+## 版本更新检测
+
+- 插件会定期（每天一次，由 WordPress 计划任务触发）调用 GitHub 仓库最新 Release API，与本地 `Version` 比较。
+- 检测到新版本时，在后台「设置 → 链接通讯接口」顶部显示提示，并提供跳转至 GitHub Releases 的链接。
+- 后台顶部新增「检查更新」按钮，可立即手动检测一次。
+- 检测结果缓存在 `lci_last_update_check` 选项与 `lci_latest_release` 瞬态（24 小时）中，避免频繁请求 GitHub API。
+- 由于 WordPress 核心不提供自动更新机制，发现新版本后需从 GitHub Releases 下载并手动替换插件文件。
 
 ## 项目结构
 
